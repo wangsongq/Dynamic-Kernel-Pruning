@@ -10,9 +10,9 @@ Here, we present a **software–hardware co-design** that bridges this gap.
 
 We introduce a **real-time dynamic weight-pruning strategy** that monitors weight similarity during training and removes redundancies.
 
-- On **MNIST**, the method reduces operations by **26.80%** while preserving **91.44%** accuracy.
-- On **ModelNet10**, the method reduces operations by **59.94%** while preserving **77.75%** accuracy.
-- Across **CIFAR-10, CIFAR-100, and ImageNet** models, the method prunes **up to 69%** of kernels at an accuracy cost of **1.6 percentage points**.
+- On **MNIST**, pruning reduced the convolutional operation count during training by **26.80%**. Hardware classification accuracy was **91.44%**.
+- On **ModelNet10**, pruning reduced the operation count of the three convolutional layers in the first set abstraction module (SA1) during training by **59.94%**. The two hardware measurements gave classification accuracies of **77.75%** and **76.10%**.
+- Across the evaluated CIFAR-10, CIFAR-100, and ImageNet models, **VGG-16 on CIFAR-100** had the largest pruning rate. Pruning removed **68.79% of convolutional weights**, and accuracy was **1.59 percentage points** below the published dense-model reference.
 
 ### Hardware side
 
@@ -20,11 +20,11 @@ We fabricate a **reconfigurable, fully digital compute-in-memory (CIM) chip** ba
 
 - The chip integrates **reconfigurable Boolean logic** directly in memory, supporting **NAND, AND, XOR, and OR**.
 - The same in-memory hardware supports both **forward computation** and **weight-similarity evaluation**.
-- The fully digital design eliminates **ADC/DAC overhead** and avoids analogue-noise-induced accuracy degradation.
+- The computation datapath avoids **conventional input DACs and MAC-output ADCs**. Once the stored resistance states are correctly resolved, arithmetic results are reconstructed digitally without analog MAC accumulation.
 
 ## Key Results
 
-Under a **22 nm node-normalized reference**, the proposed digital RRAM CIM design achieves:
+Under **22 nm normalization**, the estimated metrics for the digital RRAM CIM design are listed below.
 
 - **CIM weight density:** **4.0831 Mb/mm²**
 - **Energy efficiency:** **71.78 TOPS/W (8b/8b)** and **1189.50 TOPS/W (1b/1b)**
@@ -32,10 +32,7 @@ Under a **22 nm node-normalized reference**, the proposed digital RRAM CIM desig
 
 Here, **SWaP** denotes the product of **signed INT8 (8b/8b) energy efficiency** and **CIM weight density**, capturing the joint benefit of compute efficiency and on-chip storage density under a fixed area budget.
 
-Under the same **22 nm node-normalized reference**, the digital RRAM system reduces network-level energy consumption relative to an **NVIDIA RTX 4090** by:
-
-- **99.28% on MNIST**
-- **99.18% on ModelNet10**
+Under **22 nm normalization**, the estimated energy reduction relative to the **NVIDIA RTX 4090** baseline was **99.28%** for the MNIST convolutional and fully connected layers and **99.18%** for the three SA1 convolutional layers on ModelNet10.
 
 The chip also supports multi-bit storage, with measured write bit error rates of:
 
@@ -68,7 +65,7 @@ This script implements a **VGG16-like CNN** with:
 | Parameter | Description | Default |
 | --- | --- | --- |
 | `learning` | Learning rate for Adam optimizer | `0.001` |
-| `epoch` | Number of training epochs | `50` |
+| `epoch` | Number of training epochs | `2` |
 | `batch_size` | Training batch size (in `DataLoader`) | `64` |
 | `threshold_c` | Pruning frequency threshold in `binary_prune_model` | `0.15` |
 | `threshold_b` | Variance scaling factor for pruning criterion | `0.146` |
@@ -82,7 +79,7 @@ This script implements **PointNet++ with quantization-based pruning** for 3D poi
 
 | Parameter     | Description                                   | Default   |
 |---------------|-----------------------------------------------|-----------|
-| `epoch`       | Number of training epochs                    | `50`     |
+| `epoch`       | Number of training epochs                    | `100`    |
 | `learning`    | Learning rate for Adam optimizer             | `0.001`   |
 | `threshold_c` | Pruning frequency threshold (filter pruning) | `0.45`    |
 | `threshold_b` | Pruning variance scaling threshold           | `0.01`    |
