@@ -45,6 +45,8 @@ Together, this work establishes a **scalable brain-inspired paradigm for adaptiv
 
 # Deployment
 
+For hardware deployment, you can adjust the number of channels in each convolutional layer to fit the available RRAM array capacity.
+
 ## Clone the repository
 
 ```bash
