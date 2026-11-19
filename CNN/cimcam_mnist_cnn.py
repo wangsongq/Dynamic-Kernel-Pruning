@@ -1205,7 +1205,7 @@ testdata = DataLoader(dataset=test_data, batch_size=64, shuffle=True)
 # ===========================================
 # Set device to GPU if available, otherwise use CPU.
 # ===========================================
-device = torch.device("cuda:1" if torch.cuda.is_available() else "cpu")
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 print("using {} device.".format(device))
 
 # ===========================================

@@ -72,7 +72,7 @@ This script implements a **VGG16-like CNN** with:
 | `batch_size` | Training batch size (in `DataLoader`) | `64` |
 | `threshold_c` | Pruning frequency threshold in `binary_prune_model` | `0.15` |
 | `threshold_b` | Variance scaling factor for pruning criterion | `0.146` |
-| `device` | GPU or CPU (auto-detected) | `"cuda:1"` if available |
+| `device` | GPU or CPU (auto-detected) | `"cuda"` if available, otherwise `"cpu"` |
 
 ## Script Overview: `pointnet_train.py`
 
@@ -87,7 +87,7 @@ This script implements **PointNet++ with quantization-based pruning** for 3D poi
 | `threshold_c` | Pruning frequency threshold (filter pruning) | `0.45`    |
 | `threshold_b` | Pruning variance scaling threshold           | `0.01`    |
 | `batch_size`  | Training batch size                          | `32`      |
-| `device`      | CUDA device selection                        | `"cuda:1"` if available |
+| `device`      | CUDA device selection                        | `"cuda"` if available, otherwise `"cpu"` |
 
 If you want to test the performance of a trained PointNet++ model, you can use pointnet_test.py. Remember to update the weights path in the code before running.
 

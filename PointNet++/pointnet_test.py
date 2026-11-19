@@ -1289,7 +1289,7 @@ def euclidean_distance(A, B):
 # ==============================
 # Set device (use GPU if available)
 # ==============================
-device = torch.device("cuda:1" if torch.cuda.is_available() else "cpu")
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 print("Using {} device.".format(device))
 
 # ==============================

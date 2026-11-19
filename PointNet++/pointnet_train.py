@@ -1330,8 +1330,7 @@ test_loader = DataLoader(dataset=valid_ds, batch_size=64)
 # Optional debug setting to make CUDA operations synchronous for easier debugging of errors.
 
 # Set device to GPU if available; otherwise fallback to CPU.
-# Specifically selects cuda:1 (second GPU) if multiple GPUs are available.
-device = torch.device("cuda:1" if torch.cuda.is_available() else "cpu")
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 print("using {} device.".format(device))
 
 # Instantiate the PointNet++ classification model with Single-Scale Grouping (SSG).
