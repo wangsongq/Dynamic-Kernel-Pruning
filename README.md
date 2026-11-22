@@ -10,7 +10,7 @@ Here, we present a **software–hardware co-design** that bridges this gap.
 
 We introduce a **real-time dynamic weight-pruning strategy** that monitors weight similarity during training and removes redundancies.
 
-- On **MNIST**, pruning reduced the convolutional operation count during training by **26.80%**. Hardware classification accuracy was **91.44%**.
+- On **MNIST**, pruning reduced the convolutional operation count during training by **26.80%**. Hardware classification accuracy was **91.35%**.
 - On **ModelNet10**, pruning reduced the operation count of the three convolutional layers in the first set abstraction module (SA1) during training by **59.94%**. The two hardware measurements gave classification accuracies of **77.75%** and **76.10%**.
 - Across the evaluated CIFAR-10, CIFAR-100, and ImageNet models, **VGG-16 on CIFAR-100** had the largest pruning rate. Pruning removed **68.79% of convolutional weights**, and accuracy was **1.59 percentage points** below the published dense-model reference.
 
