@@ -12,11 +12,11 @@ We introduce a **real-time dynamic weight-pruning strategy** that monitors weigh
 
 - On **MNIST**, pruning reduced the convolutional operation count during training by **26.80%**. Hardware classification accuracy was **91.35%**.
 - On **ModelNet10**, pruning reduced the operation count of the three convolutional layers in the first set abstraction module (SA1) during training by **59.94%**. The two hardware measurements gave classification accuracies of **77.75%** and **76.10%**.
-- Across the evaluated CIFAR-10, CIFAR-100, and ImageNet models, **VGG-16 on CIFAR-100** had the largest pruning rate. Pruning removed **68.79% of convolutional weights**, and accuracy was **1.59 percentage points** below the published dense-model reference.
+- Across the evaluated CIFAR-10, CIFAR-100, and ImageNet models, **VGG-16 on CIFAR-100** had the largest pruning rate. Pruning removed **68.79% of convolutional weights**, and accuracy was **4.82 percentage points** below the published dense-model reference.
 
 ### Hardware side
 
-We fabricate a **reconfigurable, fully digital compute-in-memory (CIM) chip** based on **180 nm one-transistor-one-resistor (1T1R) RRAM arrays**.
+We fabricate a **reconfigurable, digital compute-in-memory (CIM) chip** based on **180 nm one-transistor-one-resistor (1T1R) RRAM arrays**.
 
 - The chip integrates **reconfigurable Boolean logic** directly in memory, supporting **NAND, AND, XOR, and OR**.
 - The same in-memory hardware supports both **forward computation** and **weight-similarity evaluation**.
@@ -39,7 +39,7 @@ The chip also supports multi-bit storage, with measured write bit error rates of
 - **6.1×10⁻⁶** for **binary storage**
 - **2.4×10⁻⁴** for **2-bit storage**
 
-Together, this work establishes a **scalable brain-inspired paradigm for adaptive, energy-efficient edge intelligence**.
+Together, this work establishes a **brain-inspired paradigm for adaptive, energy-efficient edge intelligence**.
 
 ---
 
