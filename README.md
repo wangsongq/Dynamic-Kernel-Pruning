@@ -60,8 +60,6 @@ python PointNet++/pointnet_test.py
 
 The MNIST script downloads the data into `./mnist_data`. PointNet++ uses the KaggleHub ModelNet10 dataset or its local cache. The test script loads the latest pruned checkpoint under `PointNet++/data`. Pass `--checkpoint /path/to/weights_epoch_2_after_pruning.pth` to select a specific state dictionary. Run training first if no checkpoint exists.
 
-The MNIST training path uses a straight-through estimator for binary weights and activations. It preserves pruned zeros and skips a deletion that would remove every live filter in a layer. PointNet++ masks entire pruned SA1 filters after quantization and excludes BatchNorm from its convolution counts. The short runs below check execution. Reproducing the reported research results requires a separate evaluation.
-
 ## Image classifier examples
 
 Keep the model folders together with `pruning_core.py`. Checkpoints are saved in the current working directory. Use separate working directories for separate experiments because model variants can have the same output filenames.
@@ -78,10 +76,6 @@ python "$P/vgg16/vgg16.py" --pretrain_epochs 1 --prune_start 1 --prune_end 3 \
 VGG16 starts pretraining at `--pretrain_lr 0.01`. The previous value of 0.05 produced a non-finite loss during a CIFAR-10 run. The pruning and fine-tuning rates remain 0.005 and 0.001. Both VGG16 entry points check the evaluation loss before saving a checkpoint. Use a fresh working directory when rerunning a failed experiment.
 
 CIFAR data is cached under `./data`. The `vgg16_pre.py` entry point accepts `--ckpt_path vgg16_cifar10_pretrained_best.pth` after the VGG example. Use `--dataset cifar100` in both stages for CIFAR-100. For ResNet50, supply `--data` pointing to an ImageNet directory compatible with torchvision. MobileNetV1 and EfficientNet use `--dataset imagenet --data /path/to/imagenet` for that branch. The ResNet50 and EfficientNet ImageNet branches use torchvision's ImageNet-1K V1 weights by default.
-
-The image classifiers and PointNet++ skip a layer for the current pruning step if all its remaining filters would be removed. This safeguard does not set a target sparsity. Check validation accuracy and per-layer filter counts during training.
-
-Each phase saves its own best state, including the first evaluation if accuracy is zero. Loading the selected state reconstructs the filter masks for subsequent updates. Omit sample limits to use the full dataset.
 
 ## Script Overview: `cimcam_mnist_cnn.py`
 
