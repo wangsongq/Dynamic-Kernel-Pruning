@@ -47,13 +47,42 @@ Together, this work establishes a **brain-inspired paradigm for adaptive, energy
 
 For hardware deployment, you can adjust the number of channels in each convolutional layer to fit the available RRAM array capacity.
 
-## Clone the repository
+## Run this local revision
+
+These commands use the files in this directory. Install a matching PyTorch and torchvision pair for your device, then run the following commands from the project root.
 
 ```bash
-git clone https://github.com/wangsongq/Dynamic-Kernel-Pruning.git
-cd Dynamic-Kernel-Pruning
-pip install -r requirements.txt
+python -m pip install -r requirements.txt
+python CNN/cimcam_mnist_cnn.py
+python PointNet++/pointnet_train.py --epochs 2
+python PointNet++/pointnet_test.py
 ```
+
+The MNIST script downloads the data into `./mnist_data`. PointNet++ uses the KaggleHub ModelNet10 dataset or its local cache. The test script loads the latest pruned checkpoint under `PointNet++/data`. Pass `--checkpoint /path/to/weights_epoch_2_after_pruning.pth` to select a specific state dictionary. Run training first if no checkpoint exists.
+
+The MNIST training path uses a straight-through estimator for binary weights and activations. It preserves pruned zeros and skips a deletion that would remove every live filter in a layer. PointNet++ masks entire pruned SA1 filters after quantization and excludes BatchNorm from its convolution counts. The short runs below check execution. Reproducing the reported research results requires a separate evaluation.
+
+## Image classifier examples
+
+Keep the model folders together with `pruning_core.py`. Checkpoints are saved in the current working directory. Use separate working directories for separate experiments because model variants can have the same output filenames.
+
+```bash
+P="Pruning strategy for different models and datasets"
+python "$P/ResNet-56/ResNet56_pre.py" --epochs 1 --max_train_samples 256 --batch_size 64
+python "$P/ResNet-56/ResNet56.py" --ckpt_path resnet56_cifar10_epoch1.pth \
+    --prune_epochs 2 --finetune_epochs 1 --max_train_samples 64 --max_test_samples 100 --batch_size 32 --workers 0
+python "$P/vgg16/vgg16.py" --pretrain_epochs 1 --prune_start 1 --prune_end 3 \
+    --finetune_epochs 1 --max_train_samples 64 --max_test_samples 100 --batch_size 32 --workers 0
+```
+
+VGG16 starts pretraining at `--pretrain_lr 0.01`. The previous value of 0.05 produced a non-finite loss during a CIFAR-10 run. The pruning and fine-tuning rates remain 0.005 and 0.001. Both VGG16 entry points check the evaluation loss before saving a checkpoint. Use a fresh working directory when rerunning a failed experiment.
+
+CIFAR data is cached under `./data`. The `vgg16_pre.py` entry point accepts `--ckpt_path vgg16_cifar10_pretrained_best.pth` after the VGG example. Use `--dataset cifar100` in both stages for CIFAR-100. For ResNet50, supply `--data` pointing to an ImageNet directory compatible with torchvision. MobileNetV1 and EfficientNet use `--dataset imagenet --data /path/to/imagenet` for that branch. The ResNet50 and EfficientNet ImageNet branches use torchvision's ImageNet-1K V1 weights by default.
+
+The image classifiers and PointNet++ skip a layer for the current pruning step if all its remaining filters would be removed. This safeguard does not set a target sparsity. Check validation accuracy and per-layer filter counts during training.
+
+Each phase saves its own best state, including the first evaluation if accuracy is zero. Loading the selected state reconstructs the filter masks for subsequent updates. Omit sample limits to use the full dataset.
+
 ## Script Overview: `cimcam_mnist_cnn.py`
 
 This script implements a **VGG16-like CNN** with:
@@ -81,12 +110,9 @@ This script implements **PointNet++ with quantization-based pruning** for 3D poi
 
 | Parameter     | Description                                   | Default   |
 |---------------|-----------------------------------------------|-----------|
-| `epoch`       | Number of training epochs                    | `100`    |
+| `--epochs`    | Number of training epochs                    | `100`    |
 | `learning`    | Learning rate for Adam optimizer             | `0.001`   |
 | `threshold_c` | Pruning frequency threshold (filter pruning) | `0.45`    |
 | `threshold_b` | Pruning variance scaling threshold           | `0.01`    |
 | `batch_size`  | Training batch size                          | `32`      |
 | `device`      | CUDA device selection                        | `"cuda"` if available, otherwise `"cpu"` |
-
-If you want to test the performance of a trained PointNet++ model, you can use pointnet_test.py. Remember to update the weights path in the code before running.
-

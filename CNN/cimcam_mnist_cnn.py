@@ -17,6 +17,7 @@ from torch.nn.modules.utils import _single, _pair, _triple
 import torch.nn.functional as F
 from torch.autograd import Function
 from collections import Counter
+from itertools import combinations
 import os
 
 import time
@@ -451,18 +452,9 @@ class BinaryConv2d(nn.Conv2d):
         Returns:
             Output tensor after binary convolution.
         """
-        # Retrieve current weight tensor
-        weights = self.weight.data
-
-        # Binarize weights: positive values -> +1.0; non-positive -> -1.0
-        binary_weights = torch.where(weights > torch.tensor(0, device=device),
-                                     torch.tensor(1.0, device=device),
-                                     torch.tensor(-1.0, device=device))
-
-        # Binarize input similarly: positive -> +1.0; non-positive -> -1.0
-        binary_input = torch.where(input > torch.tensor(0, device=device),
-                                   torch.tensor(1.0, device=device),
-                                   torch.tensor(-1.0, device=device))
+        # Keep pruned weights at zero. Activations still map zero to -1.
+        binary_weights = BinaryQuantize.apply(self.weight)
+        binary_input = torch.where(input == 0, -1.0, BinaryQuantize.apply(input))
 
         # Perform standard 2D convolution with binary weights and inputs
         return nn.functional.conv2d(binary_input, binary_weights, self.bias, self.stride,
@@ -511,22 +503,9 @@ class BinaryQuantize(Function):
 
         Returns:
             grad_input: Gradient of loss w.r.t input.
-            None: No gradient for other arguments.
         """
-        # Retrieve saved input tensor
-        input = ctx.saved_tensors
-
-        # Initialize grad_input as grad_output (STE)
-        grad_input = grad_output
-
-        # Zero gradients where input > +1
-        grad_input[input[0].gt(1)] = 0
-
-        # Zero gradients where input < -1
-        grad_input[input[0].lt(-1)] = 0
-
-        # Return gradients w.r.t input and None for the second argument (no other inputs)
-        return grad_input, None
+        (input,) = ctx.saved_tensors
+        return grad_output.masked_fill(input.abs() > 1, 0)
 
 # ===========================================
 # Define a binary linear layer with optional binary activation.
@@ -806,6 +785,9 @@ def train_model(model, epoch, traindata):
         train_accuracy = 0.0  # Initialize cumulative training accuracy
 
         model.train()  # Set model to training mode
+        # Pruning happens between epochs. Keep the mask out of checkpoints.
+        pruned = [(layer.weight, layer.weight.detach() == 0)
+                  for layer in model.modules() if isinstance(layer, BinaryConv2d)]
 
         train_bar = tqdm(traindata)  # Initialize progress bar for training data
 
@@ -822,15 +804,15 @@ def train_model(model, epoch, traindata):
 
             loss1.backward()  # Backward pass (compute gradients)
 
-            # Apply gradient mask to preserve only non-zero weight gradients for convolution layers
-            for name, param in model.named_parameters():
-                if 'weight' and 'conv' in name:
-                    if param.requires_grad:
-                        if param.grad is not None:
-                            grad_mask = param.data != 0  # Create mask for non-zero weights
-                            param.grad *= grad_mask  # Apply mask to gradients
+            for weight, mask in pruned:
+                if weight.grad is not None:
+                    weight.grad.masked_fill_(mask, 0)
 
             optimizer.step()  # Update model parameters with optimizer (e.g. Adam)
+            # Momentum from earlier batches can move a weight even with zero gradient.
+            with torch.no_grad():
+                for weight, mask in pruned:
+                    weight.masked_fill_(mask, 0)
 
             # Accumulate absolute loss scaled by batch size
             train_loss += abs(loss1.item()) * img.size(0)
@@ -908,23 +890,16 @@ def binary_prune_model(model, threshold_c, threshold_b):
     for key, value in model.state_dict().items():
         # Check if current parameter is a convolution layer weight
         if 'conv' in key and 'weight' in key:
-            # Binarize weights: positive -> +1, negative/zero -> -1
-            binary_value = torch.sign(value)
-
-            # Clone binary weights for pruning manipulation
-            weights = binary_value.clone()
+            # A filter with equal numbers of +1 and -1 is still active.
+            weights = torch.sign(value)
+            active = weights.flatten(1).ne(0).any(dim=1).nonzero().flatten().tolist()
+            if len(active) < 2:
+                value.copy_(weights)
+                continue
 
             num_filters = weights.size(0)  # Number of filters in this conv layer
-            hamming_distances = []  # List to store pairwise Hamming distances
-
-            # Calculate pairwise Hamming distances between all unique filter pairs
-            for i in range(num_filters):
-                if torch.sum(weights[i]) != 0:  # Skip fully pruned filters
-                    for j in range(i + 1, num_filters):
-                        if torch.sum(weights[j]) != 0:
-                            # Calculate Hamming distance between filter i and filter j
-                            hamming_distance_ij = calculate_hamming_distance(weights[i], weights[j])
-                            hamming_distances.append((i, j, hamming_distance_ij))
+            hamming_distances = [(i, j, calculate_hamming_distance(weights[i], weights[j]))
+                                 for i, j in combinations(active, 2)]
 
             # Extract distance values and convert to CPU for numpy operations
             distances = [distance.cpu() for _, _, distance in hamming_distances]
@@ -948,9 +923,9 @@ def binary_prune_model(model, threshold_c, threshold_b):
             filters_to_prune_final = [filter_num for filter_num, count in filter_counts.items()
                                       if count > threshold_c * (num_filters - 1)]
 
-            # Perform pruning: set weights of selected filters to zero
-            for filter_num in filters_to_prune_final:
-                weights[filter_num] = 0
+            # Skip deletion if the rule would disconnect the entire layer.
+            if len(filters_to_prune_final) < len(active):
+                weights[filters_to_prune_final] = 0
 
             # Update pruned weights back to model state_dict using .copy_() to ensure in-place update
             model.state_dict()[key].copy_(weights)
@@ -1160,7 +1135,7 @@ def test_afterp_model(model, testdata):
 
     # Write accuracy result to file 'test-accuracy-after-pruning.txt' in current script directory
     current_dir = os.path.dirname(os.path.abspath(__file__))
-    save_path = os.path.join(current_dir, f'/data/{time}/test-accuracy-after-pruning.txt')
+    save_path = os.path.join(current_dir, f'data/{time}/test-accuracy-after-pruning.txt')
 
     with open(save_path, 'a') as f:
         f.write(f'test_afterp_model: {accuracy_after_pruning}\n')

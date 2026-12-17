@@ -4,11 +4,18 @@ import torch.nn as nn
 import torch.optim as optim
 import torchvision
 import torchvision.transforms as transforms
-from torch.utils.data import DataLoader
-from collections import Counter
-import numpy as np
-import os
+
 import argparse
+import math
+import sys
+from pathlib import Path
+
+# Allow direct invocation of this script from any working directory.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from pruning_core import (
+    BestCheckpoint, PrunedFilterFreezer, make_loaders, prune_similar_filters,
+)
+
 
 # ----------------------------
 # 1. VGG16 with BatchNorm (CIFAR version)
@@ -60,95 +67,6 @@ class VGG16(nn.Module):
                 nn.init.constant_(m.bias, 0)
 
 
-# ----------------------------
-# 2. Filter Pruning Function (Full-precision, L2 similarity)
-# ----------------------------
-def prune_similar_filters(model, threshold_c=0.1, threshold_b=1.0):
-    for name, param in model.named_parameters():
-        if 'conv' in name and 'weight' in name and param.ndim == 4:
-            weights = param.data
-            num_filters = weights.size(0)
-            if num_filters <= 1:
-                continue
-
-            filter_vecs = weights.view(num_filters, -1)
-            non_zero_mask = filter_vecs.abs().sum(dim=1) > 1e-8
-            if non_zero_mask.sum().item() <= 1:
-                continue
-
-            indices = torch.where(non_zero_mask)[0].tolist()
-            distances = []
-            pairs = []
-
-            for i_idx in range(len(indices)):
-                for j_idx in range(i_idx + 1, len(indices)):
-                    i, j = indices[i_idx], indices[j_idx]
-                    dist = torch.norm(filter_vecs[i] - filter_vecs[j], p=2).item()
-                    distances.append(dist)
-                    pairs.append((i, j, dist))
-
-            if not distances:
-                continue
-
-            mean_dist = np.mean(distances)
-            std_dist = np.sqrt(np.var(distances))
-            threshold_dist = max(mean_dist - threshold_b * std_dist, 0.0)
-
-            filters_to_prune = []
-            for i, j, dist in pairs:
-                if dist < threshold_dist:
-                    filters_to_prune.append(i)
-                    filters_to_prune.append(j)
-
-            filter_counts = Counter(filters_to_prune)
-            min_count = threshold_c * (len(indices) - 1)
-            filters_to_prune_final = [f for f, cnt in filter_counts.items() if cnt > min_count]
-
-            with torch.no_grad():
-                for f in filters_to_prune_final:
-                    param.data[f] = 0.0
-
-
-# ----------------------------
-# 3. Pruned Filter Freezer (冻结已剪卷积核)
-# ----------------------------
-class PrunedFilterFreezer:
-    def __init__(self, model):
-        self.model = model
-        self.hooks = []
-        self.masks = {}
-        self._init_masks_and_hooks()
-
-    def _init_masks_and_hooks(self):
-        for name, param in self.model.named_parameters():
-            if 'conv' in name and 'weight' in name and param.ndim == 4:
-                mask = torch.ones_like(param.data)
-                self.masks[param] = mask
-                hook = param.register_hook(
-                    lambda grad, p=param: grad * self.masks[p]
-                )
-                self.hooks.append(hook)
-
-    def update_masks_after_pruning(self):
-        for name, param in self.model.named_parameters():
-            if 'conv' in name and 'weight' in name and param.ndim == 4:
-                with torch.no_grad():
-                    is_nonzero = (param.data.abs().sum(dim=(1, 2, 3), keepdim=True) > 1e-8).float()
-                    channel_mask = is_nonzero.unsqueeze(-1).unsqueeze(-1)
-                    if param in self.masks:
-                        self.masks[param] = self.masks[param] * channel_mask
-                    else:
-                        self.masks[param] = channel_mask
-
-    def remove_hooks(self):
-        for hook in self.hooks:
-            hook.remove()
-        self.hooks = []
-
-
-# ----------------------------
-# 4. Evaluation Function
-# ----------------------------
 @torch.no_grad()
 def evaluate(model, dataloader, criterion, device):
     model.eval()
@@ -159,6 +77,8 @@ def evaluate(model, dataloader, criterion, device):
         inputs, targets = inputs.to(device), targets.to(device)
         outputs = model(inputs)
         loss = criterion(outputs, targets)
+        if not torch.isfinite(loss):
+            raise FloatingPointError("VGG16 evaluation loss is not finite. Check the learning rate and checkpoint.")
         total_loss += loss.item()
         _, pred = outputs.max(1)
         total += targets.size(0)
@@ -235,8 +155,9 @@ def count_zero_weights_in_conv_layers(model):
     """
     zero_count = 0
     total_count = 0
-    for name, param in model.named_parameters():
-        if 'weight' in name and 'conv' in name:
+    for module in model.modules():
+        if isinstance(module, nn.Conv2d):
+            param = module.weight
             zero_count += torch.sum(param == 0).item()
             total_count += param.numel()
     zero_percentage = 100 * zero_count / total_count if total_count > 0 else 0
@@ -247,36 +168,38 @@ def count_zero_weights_in_conv_layers(model):
 # ----------------------------
 # 7. Data Loaders
 # ----------------------------
-def get_dataloaders(dataset='cifar10', batch_size=128):
+def get_dataloaders(dataset='cifar10', batch_size=128, num_workers=4,
+                    max_train_samples=None, max_test_samples=None):
     if dataset == 'cifar10':
         mean, std = (0.4914, 0.4822, 0.4465), (0.2023, 0.1994, 0.2010)
         num_classes = 10
-        trainset = torchvision.datasets.CIFAR10(root='./data', train=True, transform=transforms.Compose([
+        trainset = torchvision.datasets.CIFAR10(root='./data', train=True, download=True, transform=transforms.Compose([
             transforms.RandomCrop(32, padding=4),
             transforms.RandomHorizontalFlip(),
             transforms.ToTensor(),
             transforms.Normalize(mean, std),
         ]))
-        testset = torchvision.datasets.CIFAR10(root='./data', train=False, transform=transforms.Compose([
+        testset = torchvision.datasets.CIFAR10(root='./data', train=False, download=True, transform=transforms.Compose([
             transforms.ToTensor(),
             transforms.Normalize(mean, std),
         ]))
     else:
         mean, std = (0.5071, 0.4867, 0.4408), (0.2675, 0.2565, 0.2761)
         num_classes = 100
-        trainset = torchvision.datasets.CIFAR100(root='./data', train=True, transform=transforms.Compose([
+        trainset = torchvision.datasets.CIFAR100(root='./data', train=True, download=True, transform=transforms.Compose([
             transforms.RandomCrop(32, padding=4),
             transforms.RandomHorizontalFlip(),
             transforms.ToTensor(),
             transforms.Normalize(mean, std),
         ]))
-        testset = torchvision.datasets.CIFAR100(root='./data', train=False, transform=transforms.Compose([
+        testset = torchvision.datasets.CIFAR100(root='./data', train=False, download=True, transform=transforms.Compose([
             transforms.ToTensor(),
             transforms.Normalize(mean, std),
         ]))
 
-    trainloader = DataLoader(trainset, batch_size=batch_size, shuffle=True, num_workers=4, pin_memory=True)
-    testloader = DataLoader(testset, batch_size=batch_size*2, shuffle=False, num_workers=4, pin_memory=True)
+    trainloader, testloader = make_loaders(
+        trainset, testset, batch_size, num_workers, max_train_samples, max_test_samples
+    )
     return trainloader, testloader, num_classes
 
 
@@ -287,30 +210,40 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--dataset', type=str, default='cifar10', choices=['cifar10', 'cifar100'])
     parser.add_argument('--pretrain_epochs', type=int, default=100)
+    parser.add_argument('--pretrain_lr', type=float, default=0.01,
+                        help='Initial SGD learning rate for pretraining (default 0.01)')
     parser.add_argument('--prune_start', type=int, default=100)
     parser.add_argument('--prune_end', type=int, default=150)
     parser.add_argument('--finetune_epochs', type=int, default=50)
     parser.add_argument('--threshold_c', type=float, default=0.1)
     parser.add_argument('--threshold_b', type=float, default=1.0)
     parser.add_argument('--batch_size', type=int, default=128)
+    parser.add_argument('--workers', type=int, default=4)
+    parser.add_argument('--max_train_samples', type=int, help='Optional training subset size')
+    parser.add_argument('--max_test_samples', type=int, help='Optional evaluation subset size')
     args = parser.parse_args()
+    if not math.isfinite(args.pretrain_lr) or args.pretrain_lr <= 0:
+        parser.error("--pretrain_lr must be positive and finite")
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Using device: {device}")
 
     # Data
-    trainloader, testloader, num_classes = get_dataloaders(args.dataset, args.batch_size)
+    trainloader, testloader, num_classes = get_dataloaders(
+        args.dataset, args.batch_size, args.workers, args.max_train_samples, args.max_test_samples
+    )
 
     # Model
     model = VGG16(num_classes=num_classes).to(device)
     criterion = nn.CrossEntropyLoss()
-    best_acc = 0.0
 
     # === Phase 1: Pre-training ===
     print(f"\n=== Phase 1: Pre-training (Epochs 0-{args.pretrain_epochs}) ===")
-    optimizer = optim.SGD(model.parameters(), lr=0.05, momentum=0.9, weight_decay=5e-4, nesterov=True)
+    print(f"Initial pretraining learning rate: {args.pretrain_lr}")
+    optimizer = optim.SGD(model.parameters(), lr=args.pretrain_lr, momentum=0.9, weight_decay=5e-4, nesterov=True)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.pretrain_epochs)
 
+    pretrained = BestCheckpoint(f'vgg16_{args.dataset}_pretrained_best.pth')
     for epoch in range(args.pretrain_epochs):
         model.train()
         for inputs, targets in trainloader:
@@ -318,16 +251,16 @@ def main():
             optimizer.zero_grad()
             outputs = model(inputs)
             loss = criterion(outputs, targets)
+            if not torch.isfinite(loss):
+                raise FloatingPointError("VGG16 pretraining loss is not finite. Try a smaller --pretrain_lr.")
             loss.backward()
             optimizer.step()
         scheduler.step()
         _, test_acc = evaluate(model, testloader, criterion, device)
-        if test_acc > best_acc:
-            best_acc = test_acc
-            torch.save(model.state_dict(), f'vgg16_{args.dataset}_pretrained_best.pth')
+        pretrained.consider(model, test_acc)
         print(f"[Pretrain] Epoch {epoch+1}, Test Acc: {test_acc:.2f}%")
 
-    model.load_state_dict(torch.load(f'vgg16_{args.dataset}_pretrained_best.pth'))
+    pretrained.restore(model, device)
 
     # === Initialize Freezer BEFORE pruning ===
     freezer = PrunedFilterFreezer(model)
@@ -337,6 +270,7 @@ def main():
     optimizer = optim.SGD(model.parameters(), lr=0.005, momentum=0.9, weight_decay=5e-4, nesterov=True)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.prune_end - args.prune_start)
 
+    pruned = BestCheckpoint(f'vgg16_{args.dataset}_pruned_best.pth')
     for epoch in range(args.prune_start, args.prune_end):
         model.train()
         for inputs, targets in trainloader:
@@ -351,7 +285,7 @@ def main():
         # Prune
         prune_similar_filters(model, threshold_c=args.threshold_c, threshold_b=args.threshold_b)
         # Freeze newly pruned filters
-        freezer.update_masks_after_pruning()
+        freezer.update_masks_after_pruning(optimizer)
 
         # Evaluate
         _, test_acc = evaluate(model, testloader, criterion, device)
@@ -361,21 +295,21 @@ def main():
         # ✅ Element-wise zero count (as requested)
         zero_count, total_count, zero_pct = count_zero_weights_in_conv_layers(model)
 
-        if test_acc > best_acc:
-            best_acc = test_acc
-            torch.save(model.state_dict(), f'vgg16_{args.dataset}_pruned_best.pth')
+        pruned.consider(model, test_acc)
 
         print(f"[Pruning] Epoch {epoch+1}, Test Acc: {test_acc:.2f}%, "
               f"Structural Prune Rate: {prune_rate:.2f}%, "
               f"Weight Zero %: {zero_pct:.2f}%")
 
-    model.load_state_dict(torch.load(f'vgg16_{args.dataset}_pruned_best.pth'))
+    pruned.restore(model, device)
+    freezer.update_masks_after_pruning()
 
     # === Phase 3: Fine-tuning (already frozen) ===
     print(f"\n=== Phase 3: Fine-tuning (Pruned Filters Frozen) ===")
     optimizer = optim.SGD(model.parameters(), lr=0.001, momentum=0.9, weight_decay=5e-4, nesterov=True)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.finetune_epochs)
 
+    finetuned = BestCheckpoint(f'vgg16_{args.dataset}_finetuned_best.pth')
     for epoch in range(args.finetune_epochs):
         model.train()
         for inputs, targets in trainloader:
@@ -387,15 +321,11 @@ def main():
             optimizer.step()
         scheduler.step()
         _, test_acc = evaluate(model, testloader, criterion, device)
-        if test_acc > best_acc:
-            best_acc = test_acc
-            torch.save(model.state_dict(), f'vgg16_{args.dataset}_finetuned_best.pth')
+        finetuned.consider(model, test_acc)
         print(f"[Finetune] Epoch {epoch+1}, Test Acc: {test_acc:.2f}%")
 
-    # Final stats
-    print(f"\n✅ Final Best Accuracy: {best_acc:.2f}%")
-    model.load_state_dict(torch.load(f'vgg16_{args.dataset}_finetuned_best.pth'))
-    
+    finetuned.restore(model, device)
+
     print("\n📊 Final Structured Pruning Statistics:")
     stats = count_pruned_ratio(model, input_size=(3, 32, 32))
     print(f"  Original Params: {stats['total_params_original'] / 1e6:.2f} M")

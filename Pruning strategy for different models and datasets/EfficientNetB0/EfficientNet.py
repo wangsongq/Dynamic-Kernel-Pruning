@@ -4,129 +4,18 @@ import torch.nn as nn
 import torch.optim as optim
 import torchvision
 import torchvision.transforms as transforms
-from torch.utils.data import DataLoader
-from collections import Counter
-import numpy as np
+
 import argparse
-import os
+import sys
+from pathlib import Path
 
-# ----------------------------
-# Helper: Check if a conv is depthwise
-# ----------------------------
-def is_depthwise_conv(module):
-    return isinstance(module, nn.Conv2d) and module.groups == module.in_channels and module.in_channels > 1
-
-
-# ----------------------------
-# Prune Similar Filters (Skip Depthwise Conv)
-# ----------------------------
-def prune_similar_filters(model, threshold_c=0.1, threshold_b=1.0):
-    total_pruned = 0
-    for name, module in model.named_modules():
-        if isinstance(module, nn.Conv2d):
-            if is_depthwise_conv(module):
-                continue  # Skip DW conv
-
-            param = module.weight
-            weights = param.data
-            num_filters = weights.size(0)
-            if num_filters <= 1:
-                continue
-
-            filter_vecs = weights.view(num_filters, -1)
-            non_zero_mask = filter_vecs.abs().sum(dim=1) > 1e-8
-            if non_zero_mask.sum().item() <= 1:
-                continue
-
-            indices = torch.where(non_zero_mask)[0].tolist()
-            distances = []
-            pairs = []
-
-            for i_idx in range(len(indices)):
-                for j_idx in range(i_idx + 1, len(indices)):
-                    i, j = indices[i_idx], indices[j_idx]
-                    dist = torch.norm(filter_vecs[i] - filter_vecs[j], p=2).item()
-                    distances.append(dist)
-                    pairs.append((i, j, dist))
-
-            if not distances:
-                continue
-
-            mean_dist = np.mean(distances)
-            std_dist = np.sqrt(np.var(distances))
-            threshold_dist = mean_dist - threshold_b * std_dist
-            threshold_dist = max(threshold_dist, 0.0)
-
-            filters_to_prune = []
-            for i, j, dist in pairs:
-                if dist < threshold_dist:
-                    filters_to_prune.append(i)
-                    filters_to_prune.append(j)
-
-            filter_counts = Counter(filters_to_prune)
-            min_count = threshold_c * (len(indices) - 1)
-            filters_to_prune_final = [f for f, cnt in filter_counts.items() if cnt > min_count]
-
-            if filters_to_prune_final:
-                print(f"  🔪 Pruning {len(filters_to_prune_final)} filters in layer: {name}")
-
-            with torch.no_grad():
-                for f in filters_to_prune_final:
-                    param.data[f] = 0.0
-            total_pruned += len(filters_to_prune_final)
-
-    if total_pruned == 0:
-        print("  ⚠️  No filters pruned. Try: --threshold_c 0.01 --threshold_b 0.0")
-    else:
-        print(f"  ✅ Total filters pruned this epoch: {total_pruned}")
+# Allow direct invocation of this script from any working directory.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from pruning_core import (
+    BestCheckpoint, PrunedFilterFreezer, make_loaders, prune_similar_filters, imagenet_split, is_depthwise_conv,
+)
 
 
-# ----------------------------
-# Freezer (Skip DW Conv)
-# ----------------------------
-class PrunedFilterFreezer:
-    def __init__(self, model):
-        self.model = model
-        self.hooks = []
-        self.masks = {}
-        self._init_masks_and_hooks()
-
-    def _init_masks_and_hooks(self):
-        for name, module in self.model.named_modules():
-            if isinstance(module, nn.Conv2d):
-                if is_depthwise_conv(module):
-                    continue
-                param = module.weight
-                mask = torch.ones_like(param.data)
-                self.masks[param] = mask
-                hook = param.register_hook(
-                    lambda grad, p=param: grad * self.masks[p]
-                )
-                self.hooks.append(hook)
-
-    def update_masks_after_pruning(self):
-        for name, module in self.model.named_modules():
-            if isinstance(module, nn.Conv2d):
-                if is_depthwise_conv(module):
-                    continue
-                param = module.weight
-                with torch.no_grad():
-                    is_nonzero = (param.data.abs().sum(dim=(1, 2, 3), keepdim=True) > 1e-8).float()
-                    channel_mask = is_nonzero.unsqueeze(-1).unsqueeze(-1)
-                    if param in self.masks:
-                        self.masks[param] = self.masks[param] * channel_mask
-                    else:
-                        self.masks[param] = channel_mask
-
-    def remove_hooks(self):
-        for hook in self.hooks:
-            hook.remove()
-        self.hooks = []
-
-
-# ----------------------------
-# Evaluation
-# ----------------------------
 @torch.no_grad()
 def evaluate(model, dataloader, criterion, device):
     model.eval()
@@ -200,7 +89,8 @@ def count_zero_weights_in_conv_layers(model):
 # ----------------------------
 # Data Loaders
 # ----------------------------
-def get_dataloaders(dataset, data_dir=None, batch_size=128, num_workers=4):
+def get_dataloaders(dataset, data_dir=None, batch_size=128, num_workers=4,
+                    max_train_samples=None, max_test_samples=None):
     if dataset == 'cifar10':
         transform_train = transforms.Compose([
             transforms.RandomCrop(32, padding=4),
@@ -214,8 +104,6 @@ def get_dataloaders(dataset, data_dir=None, batch_size=128, num_workers=4):
         ])
         trainset = torchvision.datasets.CIFAR10(root='./data', train=True, download=True, transform=transform_train)
         testset = torchvision.datasets.CIFAR10(root='./data', train=False, download=True, transform=transform_test)
-        trainloader = DataLoader(trainset, batch_size=batch_size, shuffle=True, num_workers=num_workers, pin_memory=True)
-        testloader = DataLoader(testset, batch_size=batch_size*2, shuffle=False, num_workers=num_workers, pin_memory=True)
         num_classes = 10
         input_size = 32
 
@@ -233,16 +121,17 @@ def get_dataloaders(dataset, data_dir=None, batch_size=128, num_workers=4):
             transforms.ToTensor(),
             normalize,
         ])
-        trainset = torchvision.datasets.ImageNet(root=data_dir, split='train', transform=train_transform)
-        testset = torchvision.datasets.ImageNet(root=data_dir, split='val', transform=val_transform)
-        trainloader = DataLoader(trainset, batch_size=batch_size, shuffle=True, num_workers=num_workers, pin_memory=True)
-        testloader = DataLoader(testset, batch_size=batch_size*2, shuffle=False, num_workers=num_workers, pin_memory=True)
+        trainset = imagenet_split(root=data_dir, split='train', transform=train_transform)
+        testset = imagenet_split(root=data_dir, split='val', transform=val_transform)
         num_classes = 1000
         input_size = 224
 
     else:
         raise ValueError("dataset must be 'cifar10' or 'imagenet'")
 
+    trainloader, testloader = make_loaders(
+        trainset, testset, batch_size, num_workers, max_train_samples, max_test_samples
+    )
     return trainloader, testloader, num_classes, input_size
 
 
@@ -260,6 +149,8 @@ def main():
     parser.add_argument('--threshold_b', type=float, default=1.0)
     parser.add_argument('--batch_size', type=int, default=128)
     parser.add_argument('--workers', type=int, default=4)
+    parser.add_argument('--max_train_samples', type=int, help='Optional training subset size')
+    parser.add_argument('--max_test_samples', type=int, help='Optional evaluation subset size')
     args = parser.parse_args()
 
     if args.dataset == 'imagenet' and args.data is None:
@@ -271,39 +162,36 @@ def main():
     # Data
     print(f"Loading {args.dataset}...")
     train_loader, test_loader, num_classes, input_size = get_dataloaders(
-        args.dataset, args.data, args.batch_size, args.workers
+        args.dataset, args.data, args.batch_size, args.workers,
+        args.max_train_samples, args.max_test_samples
     )
 
     # Model
     if args.dataset == 'cifar10':
         # Load torchvision EfficientNet-B0 and modify for CIFAR-10
-        model = torchvision.models.efficientnet_b0(pretrained=False)
+        model = torchvision.models.efficientnet_b0(weights=None)
         # Replace first conv to accept 32x32 without stride
         model.features[0][0] = nn.Conv2d(3, 32, kernel_size=3, stride=1, padding=1, bias=False)
         # Replace classifier
         model.classifier[1] = nn.Linear(model.classifier[1].in_features, num_classes)
     else:  # ImageNet
-        model = torchvision.models.efficientnet_b0(pretrained=True)
+        model = torchvision.models.efficientnet_b0(weights="IMAGENET1K_V1")
         if num_classes != 1000:
             model.classifier[1] = nn.Linear(model.classifier[1].in_features, num_classes)
 
     model = model.to(device)
     criterion = nn.CrossEntropyLoss().to(device)
-    best_acc = 0.0
 
-    # === Phase 1: Pre-training (only for CIFAR-10 or custom ImageNet) ===
-    if args.dataset == 'cifar10' or not args.pretrained:
+    # === Phase 1: Pre-training (CIFAR-10) ===
+    if args.dataset == 'cifar10':
         print(f"\n=== Phase 1: Pre-training ({args.pretrain_epochs} epochs) ===")
-        if args.dataset == 'cifar10':
-            lr = 0.05
-            wd = 1e-5
-        else:
-            lr = 0.01
-            wd = 1e-5
+        lr = 0.05
+        wd = 1e-5
 
         optimizer = optim.SGD(model.parameters(), lr=lr, momentum=0.9, weight_decay=wd)
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.pretrain_epochs)
 
+        pretrained = BestCheckpoint(f'efficientnet_b0_{args.dataset}_pretrained_best.pth')
         for epoch in range(args.pretrain_epochs):
             model.train()
             for inputs, targets in train_loader:
@@ -316,14 +204,10 @@ def main():
             scheduler.step()
 
             _, test_acc = evaluate(model, test_loader, criterion, device)
-            if test_acc > best_acc:
-                best_acc = test_acc
-                torch.save(model.state_dict(), f'efficientnet_b0_{args.dataset}_pretrained_best.pth')
+            pretrained.consider(model, test_acc)
             print(f"[Pretrain] Epoch {epoch+1}, Test Acc: {test_acc:.2f}%")
 
-        # Load best pretrained
-        model.load_state_dict(torch.load(f'efficientnet_b0_{args.dataset}_pretrained_best.pth', map_location=device))
-        best_acc = 0.0
+        pretrained.restore(model, device)
     else:
         # Evaluate pretrained ImageNet model
         _, init_acc = evaluate(model, test_loader, criterion, device)
@@ -333,7 +217,7 @@ def main():
     # === Phase 2: Pruning ===
     print(f"\n=== Phase 2: Pruning ({args.prune_epochs} epochs) ===")
     freezer = PrunedFilterFreezer(model)
-    
+
     if args.dataset == 'cifar10':
         lr_prune = 0.005
     else:
@@ -342,6 +226,7 @@ def main():
     optimizer = optim.SGD(model.parameters(), lr=lr_prune, momentum=0.9, weight_decay=1e-5)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.prune_epochs)
 
+    pruned = BestCheckpoint(f'efficientnet_b0_{args.dataset}_pruned_best.pth')
     for epoch in range(args.prune_epochs):
         model.train()
         for inputs, targets in train_loader:
@@ -354,28 +239,22 @@ def main():
         scheduler.step()
 
         prune_similar_filters(model, threshold_c=args.threshold_c, threshold_b=args.threshold_b)
-        freezer.update_masks_after_pruning()
+        freezer.update_masks_after_pruning(optimizer)
 
         _, test_acc = evaluate(model, test_loader, criterion, device)
         stats = count_pruned_ratio(model, input_size=(3, input_size, input_size))
         prune_rate = stats['param_reduction_percent']
         zero_count, total_count, zero_pct = count_zero_weights_in_conv_layers(model)
 
-        if test_acc > best_acc:
-            best_acc = test_acc
-            save_path = f'efficientnet_b0_{args.dataset}_pruned_best.pth'
-            torch.save(model.state_dict(), save_path)
-            print(f"  → New best! Saved to {save_path}")
+        pruned.consider(model, test_acc)
 
         print(f"[Pruning] Epoch {epoch+1}/{args.prune_epochs}, "
               f"Test Acc: {test_acc:.2f}%, "
               f"Structural Prune: {prune_rate:.2f}%, "
               f"Weight Zero %: {zero_pct:.2f}%")
 
-    # Load best pruned
-    model.load_state_dict(torch.load(f'efficientnet_b0_{args.dataset}_pruned_best.pth', map_location=device))
-    freezer.remove_hooks()
-    freezer = PrunedFilterFreezer(model)  # Re-init with current state
+    pruned.restore(model, device)
+    freezer.update_masks_after_pruning()
 
     # === Phase 3: Fine-tuning ===
     print(f"\n=== Phase 3: Fine-tuning ({args.finetune_epochs} epochs) ===")
@@ -387,6 +266,7 @@ def main():
     optimizer = optim.SGD(model.parameters(), lr=lr_finetune, momentum=0.9, weight_decay=1e-5)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.finetune_epochs)
 
+    finetuned = BestCheckpoint(f'efficientnet_b0_{args.dataset}_finetuned_best.pth')
     for epoch in range(args.finetune_epochs):
         model.train()
         for inputs, targets in train_loader:
@@ -399,18 +279,12 @@ def main():
         scheduler.step()
 
         _, test_acc = evaluate(model, test_loader, criterion, device)
-        if test_acc > best_acc:
-            best_acc = test_acc
-            save_path = f'efficientnet_b0_{args.dataset}_finetuned_best.pth'
-            torch.save(model.state_dict(), save_path)
-            print(f"  → New best! Saved to {save_path}")
+        finetuned.consider(model, test_acc)
 
         print(f"[Finetune] Epoch {epoch+1}/{args.finetune_epochs}, Test Acc: {test_acc:.2f}%")
 
-    # Final stats
-    print(f"\n✅ Final Best Accuracy: {best_acc:.2f}%")
-    model.load_state_dict(torch.load(f'efficientnet_b0_{args.dataset}_finetuned_best.pth', map_location=device))
-    
+    finetuned.restore(model, device)
+
     print("\n📊 Final Structured Pruning:")
     stats = count_pruned_ratio(model, input_size=(3, input_size, input_size))
     print(f"  Param Reduction: {stats['param_reduction_percent']:.2f}%")

@@ -1,10 +1,13 @@
-import numpy as np
+import argparse
 import os
-import torch
-# from torch.utils.data import DataLoader, Dataset
+
+import numpy as np
 from torch.utils.data import DataLoader, Dataset
-from data.provider import pc_normalize, rotate_point_cloud_with_normal, rotate_perturbation_point_cloud_with_normal, \
-    random_scale_point_cloud, shift_point_cloud, jitter_point_cloud, shuffle_points, random_point_dropout
+
+if __package__:
+    from . import provider
+else:
+    import provider
 
 
 class ModelNet40(Dataset):
@@ -43,13 +46,7 @@ class ModelNet40(Dataset):
         return cls2name, name2cls
 
     def augment_pc(self, pc_normal):
-        rotated_pc_normal = rotate_point_cloud_with_normal(pc_normal)
-        rotated_pc_normal = rotate_perturbation_point_cloud_with_normal(rotated_pc_normal)
-        jittered_pc = random_scale_point_cloud(rotated_pc_normal[:, :3])
-        jittered_pc = shift_point_cloud(jittered_pc)
-        jittered_pc = jitter_point_cloud(jittered_pc)
-        rotated_pc_normal[:, :3] = jittered_pc
-        return rotated_pc_normal
+        return provider.augment_pc(pc_normal)
 
     def __getitem__(self, index):
         if index in self.caches:
@@ -61,11 +58,11 @@ class ModelNet40(Dataset):
         #    xyz_points = xyz_points[inds, :]
         xyz_points = xyz_points[:self.npoints, :]
         if self.normalize:
-            xyz_points[:, :3] = pc_normalize(xyz_points[:, :3])
+            xyz_points[:, :3] = provider.pc_normalize(xyz_points[:, :3])
         if self.augment:
             xyz_points = self.augment_pc(xyz_points)
         if self.dp:
-            xyz_points = random_point_dropout(xyz_points)
+            xyz_points = provider.random_point_dropout(xyz_points)
         self.caches[index] = [xyz_points, label]
         return xyz_points, label
 
@@ -74,10 +71,16 @@ class ModelNet40(Dataset):
 
 
 if __name__ == '__main__':
-    modelnet40 = ModelNet40(data_root='/home/yue/Pointnet2.PyTorch/data/ModelNet10', split='test',npoints = 1024)
-    test_loader = DataLoader(dataset=modelnet40,
-                              batch_size=16,
-                              shuffle=True)
-    for point, label in test_loader:
-        print(point.shape)
-        print(label.shape)
+    parser = argparse.ArgumentParser(description='Show point and label shapes for ModelNet40 test batches.')
+    parser.add_argument('--data_root', required=True, metavar='DIR',
+                        help='Directory containing modelnet40_shape_names.txt, modelnet40_train.txt, '
+                             'modelnet40_test.txt and the class subdirectories')
+    args = parser.parse_args()
+    try:
+        modelnet40 = ModelNet40(data_root=args.data_root, split='test', npoints=1024)
+        if not modelnet40:
+            parser.error('Empty test split. Check modelnet40_test.txt under --data_root.')
+        for points, labels in DataLoader(modelnet40, batch_size=16, shuffle=True):
+            print(f'points={tuple(points.shape)}, labels={tuple(labels.shape)}')
+    except OSError as exc:
+        parser.error(f'Cannot read ModelNet40 from --data_root {args.data_root}. {exc}')

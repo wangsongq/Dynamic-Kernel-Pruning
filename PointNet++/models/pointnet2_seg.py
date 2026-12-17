@@ -1,6 +1,12 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+if __name__ == "__main__" and not __package__:
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 from utils.set_abstraction import PointNet_SA_Module, PointNet_SA_Module_MSG
 from utils.feature_propagation import PointNet_FP_Module
 

@@ -53,16 +53,10 @@ from tqdm import tqdm  # For displaying progress bars in loops
 # ===========================================
 from pathlib import Path  # For object-oriented file system paths
 from collections import Counter  # For counting hashable objects efficiently
+from itertools import combinations
 
-import time
-time = time.strftime('%Y%m%d_%H%M%S')
-# Get current script directory path
-current_dir = os.path.dirname(os.path.abspath(__file__))
-# Construct directory path: ./data/{time}/
-save_dir = os.path.join(current_dir, f'data/{time}')
-# Check if the directory exists; if not, create it
-if not os.path.exists(save_dir):
-    os.makedirs(save_dir)
+import kagglehub
+
 
 def ball_query(xyz, new_xyz, radius, K):
     '''
@@ -579,6 +573,8 @@ class Quantize_8bit(Function):
 
         # Calculate scale factor s using input min and max range mapped to int8 range (-128 to 127)
         s = (input.max() - input.min()) / (127 - (-128))
+        if s == 0:
+            return torch.zeros_like(input)
 
         # Calculate zero point (bias)
         zero_point = 127 - input.max() / s
@@ -631,6 +627,8 @@ class Quantize(Function):
 
         # Calculate scale factor (s) to map float range to integer range
         s = (input.max() - input.min()) / (q_max - q_min)
+        if s == 0:
+            return torch.zeros_like(input)
 
         # Calculate zero point (z) to align minimum input value with q_min
         z = -(input.min() / s) + q_min
@@ -679,6 +677,8 @@ class Quantize_int8(Function):
 
         # Calculate scale factor (s) to map float range to integer range
         s = (input.max() - input.min()) / (q_max - q_min)
+        if s == 0:
+            return torch.zeros_like(input)
 
         # Calculate zero point (z) to align input.min() with q_min
         z = -(input.min() / s) + q_min
@@ -866,6 +866,11 @@ def quantize_2bit(input_tensor, min_val=-1.5, max_val=1.5):
 
     return quantized_values
     
+def pruned_filters(weight):
+    """Identify whole zero filters without interpreting cancellation as pruning."""
+    return weight.detach().flatten(1).eq(0).all(dim=1).view(-1, 1, 1, 1)
+
+
 class QuantizeConv2d(nn.Conv2d):
     def __init__(self, *args, **kwargs):
         '''
@@ -900,6 +905,9 @@ class QuantizeConv2d(nn.Conv2d):
 
         # Apply 8-bit quantization to weight tensor using Quantize_int8 function
         weight_q = Quantize_int8.apply(weight)
+        # The affine quantizer can map a floating-point zero to a nonzero code.
+        # Only force fully pruned filters to zero. Keep all other codes unchanged.
+        weight_q = weight_q.masked_fill(pruned_filters(weight), 0)
 
         # Alternative 2-bit quantization code (commented out):
         # weight_q = torch.clamp(weight, min=-1.5, max=1.5)
@@ -1002,16 +1010,16 @@ def read_off(file):
     '''
     # Check if the file starts with 'OFF' header
     if 'OFF' != file.readline().strip():
-        raise('Not a valid OFF header')
+        raise ValueError('Not a valid OFF header')
 
     # Read number of vertices, faces, and edges (edges count ignored here)
-    n_verts, n_faces, _ = tuple([int(s) for s in file.readline().strip().split(' ')])
+    n_verts, n_faces, _ = tuple([int(s) for s in file.readline().split()])
 
     # Read vertex coordinates
-    verts = [[float(s) for s in file.readline().strip().split(' ')] for i_vert in range(n_verts)]
+    verts = [[float(s) for s in file.readline().split()] for i_vert in range(n_verts)]
 
     # Read face indices, ignoring first index (which indicates number of vertices per face)
-    faces = [[int(s) for s in file.readline().strip().split(' ')][1:] for i_face in range(n_faces)]
+    faces = [[int(s) for s in file.readline().split()][1:] for i_face in range(n_faces)]
 
     return verts, faces
 
@@ -1108,7 +1116,9 @@ class Normalize(object):
         norm_pointcloud = pointcloud - np.mean(pointcloud, axis=0)
 
         # Scale point cloud so that its furthest point from origin is at distance 1
-        norm_pointcloud /= np.max(np.linalg.norm(norm_pointcloud, axis=1))
+        radius = np.max(np.linalg.norm(norm_pointcloud, axis=1))
+        if radius > 0:
+            norm_pointcloud /= radius
 
         return norm_pointcloud
 
@@ -1281,113 +1291,24 @@ train_transforms = transforms.Compose([
 ])
 
 
-import kagglehub
-from pathlib import Path
-from torch.utils.data import DataLoader
-
-# ===========================================
-# 1. Download ModelNet10 dataset using KaggleHub
-# ===========================================
-
-# Download dataset and get extracted directory path
-kaggle_dataset_path = kagglehub.dataset_download("balraj98/modelnet10-princeton-3d-object-dataset")
-print("Dataset directory:", kaggle_dataset_path)
-
-# Convert to Path object
-dataset_dir = Path(kaggle_dataset_path)
-
-# ===========================================
-# 2. Initialize train and validation datasets
-# Make sure PointCloudData and train_transforms are defined in your project
-# ===========================================
-
-train_ds = PointCloudData(dataset_dir, transform=train_transforms)
-valid_ds = PointCloudData(dataset_dir, valid=True, folder='test', transform=train_transforms)
-
-# ===========================================
-# 3. Build classes dict from dataset folders
-# ===========================================
-classes = {folder: i for i, folder in enumerate(sorted(train_ds.classes))}
-inv_classes = {i: cat for cat, i in classes.items()}
-
-# ===========================================
-# 4. Print dataset information
-# ===========================================
-print('Train dataset size:', len(train_ds))
-print('Valid dataset size:', len(valid_ds))
-print('Number of classes:', len(train_ds.classes))
-print('Sample pointcloud shape:', train_ds[0]['pointcloud'].size())
-print('Class:', inv_classes[train_ds[0]['category']])
-
-# ===========================================
-# 5. Create DataLoaders
-# ===========================================
-train_loader = DataLoader(dataset=train_ds, batch_size=32, shuffle=True)
-test_loader = DataLoader(dataset=valid_ds, batch_size=64)
+def sa1_weights(model):
+    """Yield only the three SA1 convolution weights, excluding BatchNorm."""
+    for name, param in model.named_parameters():
+        if name.startswith('pt_sa1.backbone.Conv') and name.endswith('.weight'):
+            yield name, param
 
 
-# os.environ['CUDA_LAUNCH_BLOCKING'] = "1"
-# Optional debug setting to make CUDA operations synchronous for easier debugging of errors.
-
-# Set device to GPU if available; otherwise fallback to CPU.
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-print("using {} device.".format(device))
-
-# Instantiate the PointNet++ classification model with Single-Scale Grouping (SSG).
-# Input channels = 3 (x, y, z), number of classes = 10 (e.g. ModelNet10).
-model = pointnet2_cls_ssg(in_channels=3, nclasses=10)
-
-# Move model to selected device (GPU or CPU).
-model.to(device)
-
-
-# Function to calculate Hamming distance between two tensors
-def calculate_hamming_distance(weight1, weight2):
-    '''
-    Calculate Hamming distance between two weight tensors.
-
-    :param weight1: torch tensor, first weight tensor
-    :param weight2: torch tensor, second weight tensor
-    :return: int, Hamming distance (number of differing elements)
-    '''
-
-    # Reshape both weight tensors into 1D vectors for element-wise comparison
-    weights1 = weight1.view(-1)
-    weights2 = weight2.view(-1)
-
-    # Calculate Hamming distance:
-    # Count number of positions where weights1 and weights2 differ
-    hamming_distance = (weight1 != weight2).sum().item()
-
-    return hamming_distance
-
-def euclidean_distance(A, B):
-    '''
-    Calculate Euclidean distance between two tensors.
-
-    :param A: torch tensor, first input tensor
-    :param B: torch tensor, second input tensor
-    :return: float tensor, Euclidean distance between A and B
-    '''
-
-    # Compute the L2 norm of the difference between A and B
-    # Equivalent to sqrt(sum((A - B)^2))
-    distance = torch.norm(A - B)
-
-    # Return the computed Euclidean distance
-    return distance
-
-def train_model(model, epoch, traindata):
+def train_model(model, epoch, traindata, test_loader, optimizer, save_dir):
     '''
     Train the model for a specified number of epochs, with pruning and evaluation after each epoch.
 
     :param model: PyTorch model to train
     :param epoch: int, number of epochs to train
-    :param traindata: DataLoader, training dataset loader (currently unused; uses train_loader globally)
+    :param traindata: DataLoader for the training split
     '''
+    device = next(model.parameters()).device
+    loss = nn.CrossEntropyLoss()
     for epoch in range(epoch):  # Loop over epochs
-        train_loss_all = []
-        train_accur_all = []
 
         train_loss = 0  # Initialize total training loss
         train_num = 0.0  # Initialize total sample count
@@ -1395,7 +1316,7 @@ def train_model(model, epoch, traindata):
 
         model.train()  # Set model to training mode
 
-        train_bar = tqdm(train_loader)  # Progress bar for training loop
+        train_bar = tqdm(traindata)  # Progress bar for training loop
 
         for step, data in enumerate(train_bar):  # Loop over batches
             # Get input point cloud and target labels
@@ -1418,15 +1339,7 @@ def train_model(model, epoch, traindata):
             # Backward pass: compute gradients
             loss1.backward()
 
-            # Gradient masking: zero out gradients for weights that are already pruned (equal to zero)
-            for name, param in model.named_parameters():
-                if 'weight' and 'Conv' in name:
-                    if param.requires_grad:
-                        if param.grad is not None:
-                            grad_mask = param.data != 0  # Mask: True for non-zero weights
-                            param.grad *= grad_mask     # Zero gradients for pruned weights
-
-            optimizer.step()  # Update parameters using optimizer
+            optimizer.step()
 
             # Accumulate training loss (multiplied by batch size)
             train_loss += abs(loss1.item()) * inputs.size(0)
@@ -1441,309 +1354,117 @@ def train_model(model, epoch, traindata):
         print("epoch：{} ， train-Loss：{} , train-accuracy：{}".format(
             epoch + 1, train_loss / train_num, train_accuracy / train_num))
 
-        # Append epoch loss and accuracy to lists for logging or plotting
-        train_loss_all.append(train_loss / train_num)
-        train_accur_all.append(train_accuracy.double().item() / train_num)
+        # Preserve the existing checkpoint conventions: a full model before
+        # pruning, and a plain state_dict afterwards for independent evaluation.
+        torch.save(model, save_dir / f'weights_epoch_{epoch + 1}_before_pruning.pth')
+        log_pruning(model, save_dir, 'before')
 
-        current_dir = os.path.dirname(os.path.abspath(__file__))
-        save_path = os.path.join(current_dir, f'data/{time}/weights_epoch_{epoch + 1}_before_pruning.pth')
+        test_loss, test_accuracy = evaluate(model, test_loader)
+        print(f"test-Loss：{test_loss} , test-accuracy-before-pruning：{test_accuracy}")
+        with (save_dir / 'test-accuracy-before-pruning.txt').open('a') as f:
+            f.write(f'Accuracy on test set before pruning: {test_accuracy}\n')
 
-        # ========== Save model weights before pruning ==========
-        torch.save(model, save_path)
-
-        # ========== Count number of zero weights before pruning ==========
-        count_zero_weights_in_conv_layers_beforep(model)
-
-        # ========== Test model before pruning ==========
-        test_beforep_model(model, test_loader)
-
-        # ========== Prune the model using quantization-based pruning ==========
         quantize_prune_model(model, threshold_c=0.45, threshold_b=0.01)
-
-        # ========== Save model weights after pruning ==========
-        pruned_weight_path = os.path.join(current_dir, f'data/{time}/weights_epoch_{epoch + 1}_after_pruning.pth')
-        torch.save(model.state_dict(), pruned_weight_path)
+        # masked_fill blocks future gradients. Clear the corresponding Adam
+        # moments as well, so past updates cannot reactivate pruned filters.
+        for _, param in sa1_weights(model):
+            mask = pruned_filters(param)
+            for key in ("exp_avg", "exp_avg_sq", "max_exp_avg_sq"):
+                if key in optimizer.state[param]:
+                    optimizer.state[param][key].masked_fill_(mask, 0)
+        pruned_weight_path = save_dir / f'weights_epoch_{epoch + 1}_after_pruning.pth'
+        # Publish only complete checkpoints to the auto-discovery code.
+        temporary = pruned_weight_path.with_suffix('.tmp')
+        torch.save(model.state_dict(), temporary)
+        temporary.replace(pruned_weight_path)
         print(f"Pruned model weights saved to {pruned_weight_path}")
+        log_pruning(model, save_dir, 'after')
 
-        # ========== Count number of zero weights after pruning ==========
-        count_zero_weights_in_conv_layers_afterp(model)
 
-def count_zero_weights_in_conv_layers_beforep(model):
-    '''
-    Count and log the number of zero weights in convolution layers before pruning.
-
-    :param model: PyTorch model to analyze
-    '''
-    zero_count = 0    # Counter for zero weights
-    total_count = 0   # Counter for total weights
-
-    # Iterate through all model parameters by name
-    for name, param in model.named_parameters():
-        # Uncomment for debugging:
-        # print(name)
-        # print(param.shape)
-
-        # Select parameters that are weights of Conv layers within pt_sa1 module
-        if 'weight' in name and 'Conv' and 'pt_sa1' in name:
-            # Count number of zero elements in current parameter tensor
-            zero_count += torch.sum(param == 0).item()
-
-            # Count total number of elements in current parameter tensor
-            total_count += param.numel()
-
-    # Calculate percentage of zero weights
-    zero_percentage = 100 * zero_count / total_count if total_count > 0 else 0
-
-    # Print summary statistics
+def log_pruning(model, save_dir, stage):
+    total_count = sum(p.numel() for _, p in sa1_weights(model))
+    zero_count = sum(p.eq(0).sum().item() for _, p in sa1_weights(model))
+    zero_percentage = 100 * zero_count / total_count if total_count else 0
     print(f"Total convolution weights: {total_count}, Zero weights: {zero_count}, Percentage: {zero_percentage:.2f}%")
-
-    current_dir = os.path.dirname(os.path.abspath(__file__))
-    save_path = os.path.join(current_dir, f'data/{time}/before_pruning_info.txt')
-
-    # Write statistics to file for logging
-    with open(save_path, 'a') as f:
+    with (save_dir / f'{stage}_pruning_info.txt').open('a') as f:
         f.write(f'Total parameters: {total_count}\n')
-        f.write(f'Zero parameters before pruning: {zero_count}\n')
+        f.write(f'Zero parameters {stage} pruning: {zero_count}\n')
         f.write(f'pruning rate: {zero_percentage}\n')
 
 
-def count_zero_weights_in_conv_layers_afterp(model):
-    '''
-    Count and log the number of zero weights in convolution layers after pruning.
-
-    :param model: PyTorch model to analyze
-    '''
-    zero_count = 0    # Counter for zero weights
-    total_count = 0   # Counter for total weights
-
-    # Iterate through all model parameters by name
-    for name, param in model.named_parameters():
-        # Select parameters that are weights of Conv layers within pt_sa1 module
-        if 'weight' in name and 'Conv' and 'pt_sa1' in name:
-            # Count number of zero elements in current parameter tensor
-            zero_count += torch.sum(param == 0).item()
-
-            # Count total number of elements in current parameter tensor
-            total_count += param.numel()
-
-    # Calculate percentage of zero weights
-    zero_percentage = 100 * zero_count / total_count if total_count > 0 else 0
-
-    # Print summary statistics
-    print(f"Total convolution weights: {total_count}, Zero weights: {zero_count}, Percentage: {zero_percentage:.2f}%")
-
-    current_dir = os.path.dirname(os.path.abspath(__file__))
-    save_path = os.path.join(current_dir, f'data/{time}/after_pruning_info.txt')
-
-    # Write statistics to file for logging
-    with open(save_path, 'a') as f:
-        f.write(f'Total parameters: {total_count}\n')
-        f.write(f'Zero parameters after pruning: {zero_count}\n')
-        f.write(f'pruning rate: {zero_percentage}\n')
-
-def test_beforep_model(model, testdata):
-    '''
-    Evaluate the model on the test dataset before pruning.
-
-    :param model: PyTorch model to evaluate
-    :param testdata: DataLoader for test dataset
-    '''
-    # Initialize lists to store per-batch test loss and accuracy (optional use)
-    test_loss_all = []
-    test_accur_all = []
-
-    test_loss = 0       # Initialize total test loss
-    test_accuracy = 0.0 # Initialize total number of correct predictions
-    test_num = 0        # Initialize total number of samples
-
-    model.eval()  # Set model to evaluation mode (disables dropout, BN update)
-
-    # Disable gradient computation for evaluation to save memory and computation
-    with torch.no_grad():
-        test_bar = tqdm(testdata)  # Progress bar for test loop
-
-        for data in test_bar:
-            # Extract inputs (point cloud) and target labels from batch
-            inputs, target = data['pointcloud'].to(device).float(), data['category'].to(device)
-
-            # Split inputs into xyz coordinates and additional features (if any)
-            xyz, points = inputs[:, :, :3], inputs[:, :, 3:]
-
-            # Forward pass: obtain model outputs
-            outputs = model(xyz.to(device), points.to(device))
-
-            # Calculate cross-entropy loss
-            loss2 = loss(outputs, target.to(device))
-
-            # Convert outputs to predicted class indices
-            outputs = torch.argmax(outputs, 1)
-
-            # Accumulate total test loss (multiplied by batch size)
-            test_loss = test_loss + abs(loss2.item()) * inputs.size(0)
-
-            # Calculate number of correct predictions in this batch
-            accuracy = torch.sum(outputs == target.to(device))
-            test_accuracy = test_accuracy + accuracy
-
-            # Update total number of samples seen so far
-            test_num += xyz.shape[0]
-
-            # Calculate running test accuracy
-            accuracy_before_pruning = test_accuracy / test_num
-
-    # Print final test loss and accuracy after evaluation
-    print("test-Loss：{} , test-accuracy-before-pruning：{}".format(
-        test_loss / test_num, accuracy_before_pruning))
-
-    # Append results to lists (optional logging use)
-    test_loss_all.append(test_loss / test_num)
-    test_accur_all.append(test_accuracy.double().item() / test_num)
-
-    current_dir = os.path.dirname(os.path.abspath(__file__))
-    save_path = os.path.join(current_dir, f'data/{time}/test-accuracy-before-pruning.txt')
-
-    # Write evaluation results to file for logging
-    with open(save_path, 'a') as f:
-        f.write(f'Accuracy on test set before pruning: {accuracy_before_pruning}\n')
+@torch.no_grad()
+def evaluate(model, test_loader):
+    device = next(model.parameters()).device
+    model.eval()
+    total_loss = correct = count = 0
+    for data in tqdm(test_loader, desc="Testing"):
+        inputs = data['pointcloud'].to(device).float()
+        targets = data['category'].to(device)
+        outputs = model(inputs[:, :, :3], inputs[:, :, 3:])
+        total_loss += F.cross_entropy(outputs, targets).item() * inputs.size(0)
+        correct += (outputs.argmax(dim=1) == targets).sum().item()
+        count += inputs.size(0)
+    if not count:
+        raise ValueError("ModelNet10 test split is empty.")
+    return total_loss / count, correct / count
 
 
-def test_afterp_model(model, testdata):
-    '''
-    Evaluate the model on the test dataset after pruning.
-
-    :param model: PyTorch model to evaluate
-    :param testdata: DataLoader for test dataset
-    '''
-    # Initialize lists to store per-batch test loss and accuracy (optional)
-    test_loss_all = []
-    test_accur_all = []
-
-    test_loss = 0       # Initialize total test loss
-    test_accuracy = 0.0 # Initialize total number of correct predictions
-    test_num = 0        # Initialize total number of samples
-
-    model.eval()  # Set model to evaluation mode (disables dropout, BN update)
-
-    # Disable gradient computation for evaluation to save memory and computation
-    with torch.no_grad():
-        test_bar = tqdm(testdata)  # Progress bar for test loop
-
-        for data in test_bar:
-            # Extract inputs (point cloud) and target labels from batch
-            inputs, target = data['pointcloud'].to(device).float(), data['category'].to(device)
-
-            # Split inputs into xyz coordinates and additional features (if any)
-            xyz, points = inputs[:, :, :3], inputs[:, :, 3:]
-
-            # Forward pass: obtain model outputs
-            outputs = model(xyz.to(device), points.to(device))
-
-            # Calculate cross-entropy loss
-            loss2 = loss(outputs, target.to(device))
-
-            # Convert outputs to predicted class indices
-            outputs = torch.argmax(outputs, 1)
-
-            # Accumulate total test loss (multiplied by batch size)
-            test_loss = test_loss + abs(loss2.item()) * inputs.size(0)
-
-            # Calculate number of correct predictions in this batch
-            accuracy = torch.sum(outputs == target.to(device))
-            test_accuracy = test_accuracy + accuracy
-
-            # Update total number of samples seen so far
-            test_num += xyz.shape[0]
-
-            # Calculate running test accuracy
-            accuracy_after_pruning = test_accuracy / test_num
-
-    # Print final test loss and accuracy after evaluation
-    print("test-Loss：{} , test-accuracy-after-pruning：{}".format(
-        test_loss / test_num, accuracy_after_pruning))
-
-    # Append results to lists (optional logging use)
-    test_loss_all.append(test_loss / test_num)
-    test_accur_all.append(test_accuracy.double().item() / test_num)
-
-    current_dir = os.path.dirname(os.path.abspath(__file__))
-    save_path = os.path.join(current_dir, f'data/{time}/test-accuracy-after-pruning.txt')
-    # Write evaluation results to file for logging
-    with open(save_path, 'a') as f:
-        # f.write(f'Accuracy on test set before pruning: {accuracy_before_pruning}\n')
-        f.write(f'test_afterp_model: {accuracy_after_pruning}\n')
-
-# Save model parameters with quantization-based pruning
+@torch.no_grad()
 def quantize_prune_model(model, threshold_c, threshold_b):
-    '''
-    Prune similar filters in convolution layers using quantization-based similarity.
-
-    :param model: PyTorch model to prune
-    :param threshold_c: float, pruning threshold based on filter occurrence frequency
-    :param threshold_b: float, pruning threshold based on distance variance
-    '''
-    # Iterate over all model state_dict items (parameter tensors)
-    for key, value in model.state_dict().items():
-        # Select only convolution layer weights within 'pt_sa1' module
-        if 'Conv' in key and 'weight' and 'pt_sa1' in key:
-            print(key)
-
-            weights = value  # Get current weight tensor
-
-            close_filters = []  # List to store filters identified for pruning (not used further here)
-            num_filters = weights.size(0)  # Number of filters in current layer
-            hamming_distances = []  # Store pairwise filter distances
-
-            # Calculate pairwise Euclidean distances between filters
-            for i in range(num_filters):
-                if torch.sum(weights[i]) != 0:  # Skip zero filters
-                    for j in range(i + 1, num_filters):
-                        if torch.sum(weights[j]) != 0:
-                            hamming_distance_ij = euclidean_distance(weights[i], weights[j])
-                            hamming_distances.append((i, j, hamming_distance_ij))
-
-            # Extract all computed distances for statistical analysis
-            distances = [distance.cpu() for _, _, distance in hamming_distances]
-
-            # Calculate mean and variance of distances
-            ean_distance = np.mean(distances)
-            variance_distance = np.var(distances)
-
-            filters_to_prune = []  # Initialize list of filters to prune
-
-            # Identify filter pairs with distance below threshold
-            for i, j, distance in hamming_distances:
-                if distance < ean_distance - threshold_b * variance_distance:
-                    filters_to_prune.append(i)
-                    filters_to_prune.append(j)
-
-            # Count how frequently each filter appears in close pairs
-            filter_counts = Counter(filters_to_prune)
-            print(filter_counts)
-
-            # Finalize filters to prune based on occurrence frequency threshold_c
-            filters_to_prune_final = [filter_num for filter_num, count in filter_counts.items()
-                                      if count > threshold_c * (num_filters - 1)]
-
-            # Prune selected filters by setting their weights to zero
-            for filter_num in filters_to_prune_final:
-                weights[filter_num] = 0
-
-            # Update model state_dict with pruned weights
-            model.state_dict()[key].copy_(weights)  # .copy_() ensures in-place update
+    """Prune SA1 filters using the original pairwise Euclidean distance rule."""
+    for key, weights in sa1_weights(model):
+        active = (~pruned_filters(weights).flatten()).nonzero().flatten().tolist()
+        if len(active) < 2:
+            continue
+        pairs = list(combinations(active, 2))
+        distances = torch.stack([torch.norm(weights[i] - weights[j])
+                                 for i, j in pairs]).cpu().numpy()
+        cutoff = np.mean(distances) - threshold_b * np.var(distances)
+        counts = Counter(index for pair, distance in zip(pairs, distances)
+                         if distance < cutoff for index in pair)
+        selected = [i for i, count in counts.items()
+                    if count > threshold_c * (weights.size(0) - 1)]
+        if len(selected) == len(active):
+            print(f"{key}: skipping pruning to preserve all {len(active)} remaining filters")
+            continue
+        if selected:
+            weights[selected] = 0
+        print(f"{key}: pruned {len(selected)} additional filters")
 
 
-# Set number of training epochs
-epoch = 100  # Number of training iterations (epochs) to run
+def modelnet_root():
+    root = Path(kagglehub.dataset_download("balraj98/modelnet10-princeton-3d-object-dataset"))
+    print("Dataset directory:", root)
+    return root
 
-# Set learning rate for optimizer
-learning = 0.001
 
-# Initialize Adam optimizer with model parameters and learning rate
-optimizer = torch.optim.Adam(model.parameters(), lr=learning)
+def main():
+    parser = argparse.ArgumentParser(description="Train PointNet++ on ModelNet10")
+    parser.add_argument("--epochs", type=int, default=100, help="Training epochs (default: 100)")
+    args = parser.parse_args()
+    if args.epochs < 1:
+        parser.error("--epochs must be positive")
 
-# Define loss function as Cross Entropy Loss
-# Suitable for multi-class classification tasks
-loss = nn.CrossEntropyLoss()
+    root = modelnet_root()
+    train_ds = PointCloudData(root, transform=train_transforms)
+    valid_ds = PointCloudData(root, valid=True, folder="test")
+    if len(train_ds) < 2 or not len(valid_ds):
+        parser.error("ModelNet10 requires at least two training samples and one test sample.")
+    print("Train dataset size:", len(train_ds))
+    print("Valid dataset size:", len(valid_ds))
+    print("Number of classes:", len(train_ds.classes))
+    # BatchNorm1d needs at least two examples when training.
+    train_loader = DataLoader(train_ds, batch_size=32, shuffle=True,
+                              drop_last=(len(train_ds) % 32 == 1))
+    test_loader = DataLoader(valid_ds, batch_size=64)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"Using {device} device.")
+    model = pointnet2_cls_ssg(in_channels=3, nclasses=10).to(device)
+    optimizer = torch.optim.Adam(model.parameters(), lr=0.001)
+    save_dir = Path(__file__).resolve().parent / "data" / time.strftime("%Y%m%d_%H%M%S")
+    save_dir.mkdir(parents=True, exist_ok=False)
+    train_model(model, args.epochs, train_loader, test_loader, optimizer, save_dir)
 
-# Start training the model using the defined training loop
-train_model(model, epoch=epoch, traindata=train_loader)
+
+if __name__ == "__main__":
+    main()

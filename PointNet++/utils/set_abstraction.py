@@ -1,5 +1,11 @@
 import torch
 import torch.nn as nn
+
+if __name__ == "__main__" and not __package__:
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 from utils.sampling import fps
 from utils.grouping import ball_query
 from utils.common import gather_points

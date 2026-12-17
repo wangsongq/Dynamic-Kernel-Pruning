@@ -1,12 +1,14 @@
+import argparse
 import json
-import numpy as np
 import os
-import torch
-from torch.utils.data import DataLoader, Dataset
-import sys
-sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from data.provider import pc_normalize, rotate_point_cloud_with_normal, rotate_perturbation_point_cloud_with_normal, \
-    random_scale_point_cloud, shift_point_cloud, jitter_point_cloud, shuffle_points, random_point_dropout
+
+import numpy as np
+from torch.utils.data import Dataset
+
+if __package__:
+    from . import provider
+else:
+    import provider
 
 
 class ShapeNet(Dataset):
@@ -57,13 +59,7 @@ class ShapeNet(Dataset):
         return l
 
     def augment_pc(self, pc_normal):
-        rotated_pc_normal = rotate_point_cloud_with_normal(pc_normal)
-        rotated_pc_normal = rotate_perturbation_point_cloud_with_normal(rotated_pc_normal)
-        jittered_pc = random_scale_point_cloud(rotated_pc_normal[:, :3])
-        jittered_pc = shift_point_cloud(jittered_pc)
-        jittered_pc = jitter_point_cloud(jittered_pc)
-        rotated_pc_normal[:, :3] = jittered_pc
-        return rotated_pc_normal
+        return provider.augment_pc(pc_normal)
 
     def __getitem__(self, index):
         if index in self.caches:
@@ -74,11 +70,11 @@ class ShapeNet(Dataset):
             labels = pc[:, -1].astype(np.int32)
 
             if self.normalize:
-                xyz_points[:, :3] = pc_normalize(xyz_points[:, :3])
+                xyz_points[:, :3] = provider.pc_normalize(xyz_points[:, :3])
             if self.augment:
                 xyz_points = self.augment_pc(xyz_points)
             if self.dp:
-                xyz_points = random_point_dropout(xyz_points)
+                xyz_points = provider.random_point_dropout(xyz_points)
             self.caches[index] = xyz_points, labels
 
         # resample
@@ -92,6 +88,16 @@ class ShapeNet(Dataset):
 
 
 if __name__ == '__main__':
-    shapenet = ShapeNet(data_root='/root/shapenetcore_partanno_segmentation_benchmark_v0_normal', split='test', npoints=2500)
-    print(shapenet.__len__())
-    print(shapenet.__getitem__(0))
+    parser = argparse.ArgumentParser(description='Show point and label shapes for a ShapeNet Part test sample.')
+    parser.add_argument('--data_root', required=True, metavar='DIR',
+                        help='Directory containing synsetoffset2category.txt, train_test_split/ '
+                             'and the synset subdirectories')
+    args = parser.parse_args()
+    try:
+        shapenet = ShapeNet(data_root=args.data_root, split='test', npoints=2500)
+        if not shapenet:
+            parser.error('Empty test split. Check train_test_split/shuffled_test_file_list.json under --data_root.')
+        points, labels = shapenet[0]
+        print(f'test samples={len(shapenet)}, points={points.shape}, labels={labels.shape}')
+    except OSError as exc:
+        parser.error(f'Cannot read ShapeNet from --data_root {args.data_root}. {exc}')
